@@ -56,6 +56,7 @@ SQL
     export DATABASE_URL=postgresql://central_test@127.0.0.1:55439/postgres
 fi
 entry=app:sio_app
+if [[ ${2:-} == rooms ]]; then entry=room_server:sio_app; fi
 if [[ ${2:-} == dashboard ]]; then entry=ui_server:sio_app; fi
 python -m uvicorn "$entry" --app-dir "$tests" --host 127.0.0.1 --port 5040 --log-level warning &
 app=$!
@@ -63,12 +64,17 @@ if [[ ${2:-} == workers ]]; then
     python -m uvicorn app:sio_app --host 127.0.0.1 --port 5041 --log-level warning &
     second=$!
 fi
-if [[ ${2:-} == scale ]]; then
+if [[ ${2:-} == scale || ${2:-} == rooms ]]; then
     for port in 5041 5042 5043; do
-        python -m uvicorn app:sio_app --host 127.0.0.1 --port "$port" --log-level warning &
+        python -m uvicorn "$entry" --app-dir "$tests" --host 127.0.0.1 --port "$port" --log-level warning &
         extra+=("$!")
     done
     sleep 4
+    if [[ ${2:-} == rooms ]]; then
+        kill -0 "$red" "$app" "${extra[@]}"
+        python -u "$tests/rooms.py" "$app" "${extra[@]}"
+        exit
+    fi
     clients=()
     port=5040
     for worker in "$app" "${extra[@]}"; do

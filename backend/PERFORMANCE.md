@@ -85,3 +85,71 @@ long-running behavior of that build. The shorter indexed trials used the final t
   entries in the tested viewport.
 
 See [the ingestion guide](INGESTION.md) for commands and deployment settings.
+
+## One hour with 100 simultaneous rooms
+
+**All 3,600,000 events matched across senders, listeners and PostgreSQL.** Every
+room had 36,000 acknowledgments, 36,000 live deliveries and 36,000 stored rows.
+There were no missing sequence numbers, duplicate deliveries, wrong-room messages,
+payload mismatches, rejected sends or unexpected disconnects.
+[Per-room results](tests/rooms-7070d1b.csv) include latency percentiles and ID checks.
+
+The run lasted 3,600 seconds on commit 7070d1b, from 01:02:15 to 02:02:15 EAT on
+28 December 2026. It used four Uvicorn workers, PostgreSQL 16.2 with the trigram index,
+Redis 6.2.14, one synthetic owner per private room and 200 Socket.IO WebSocket connections
+on loopback. Each listener connected to a different worker from its sender. All rooms
+sent together every 100 ms, giving 10 events/s per room and 1,000/s overall.
+Severity rotated each round. There were no retries or scheduled skips.
+
+| Level | Events | Median | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| INFO | 900,000 | 27 ms | 50 ms | 82 ms |
+| WARNING | 900,000 | 27 ms | 50 ms | 83 ms |
+| ERROR | 900,000 | 27 ms | 51 ms | 82 ms |
+| SUCCESS | 900,000 | 27 ms | 50 ms | 82 ms |
+| All | 3,600,000 | 27 ms | 50 ms | 82 ms |
+
+The p95 per room ranged from 41 to 56 ms. Worker RSS sampled once per minute
+ranged from 74.4 to 76.5 MiB per process and ended between 74.9 and 75.3 MiB.
+The sender ran more than 100 ms late on two of 36,000 rounds, with a maximum
+scheduling delay of 216 ms. Latency starts immediately before the sender calls
+Socket.IO and ends at the observer callback. It excludes scheduling delay, browser
+rendering, network distance and hosted email notifications.
+
+### Latency investigation
+
+Two one-minute windows stood out. In minutes 9 and 39, p99 reached 492 ms and
+216 ms respectively. The following minutes measured 115 ms and 112 ms. Neither
+window included a PostgreSQL checkpoint completion. This timing alone cannot
+rule out database or host contention. The first run recorded end-to-end times
+and lacked the detail needed to assign the delay to a specific component.
+
+The review found no sustained backlog or delivery regression. Keep the current
+production defaults. The repeatable runner now records database write and Socket.IO
+emit timings by worker, plus scheduler lag and listener latency. On recurrence,
+compare these windows before changing pool capacity or broadcast behavior.
+Database timing starts after pool acquisition and includes the access query.
+Emit timing covers the server call and excludes downstream listener processing.
+The measurements overlap, so their percentiles should not be added together.
+
+### Reproduction
+
+Use the isolated environment and dependencies in [the ingestion guide](INGESTION.md).
+Allow several GiB of writable space for the temporary PostgreSQL cluster. The
+runner creates and removes the local database. Select a disk-backed TMPDIR when
+the system temporary directory has limited space.
+
+```sh
+TRGM=1 DURATION=3600 bash backend/tests/run.sh backend rooms
+```
+
+Use DURATION=120 for a shorter instrumentation check. An interval line reports
+listener and scheduler p50, p95 and p99 in milliseconds. A stages line reports
+write and emit timings per worker. The runner checks each sequence by database ID
+and exits unsuccessfully on a missing or duplicate event or any room error.
+
+The separate two-minute check reconciled all 120,000 events. Its listener p95 was
+51 ms. In the first minute each worker recorded 9 ms p95 for writes and 3 ms p95 for
+emits. The test initially omitted the final timing window during process shutdown.
+Moving the final report to ASGI lifespan shutdown fixed this. A short rerun verified
+all four final timing reports and reconciled 12,000 more events.

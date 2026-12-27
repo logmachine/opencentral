@@ -133,3 +133,5 @@ LOG_FLUSH_MS=5 RATES=1000 DURATION=1800 bash backend/tests/run.sh backend load
 ```
 
 The scale test uses four independent client processes, each targeting a different worker and room at 1,250 events per second. All workers share PostgreSQL and Redis.
+
+See the [100-room one-hour regression](PERFORMANCE.md#one-hour-with-100-simultaneous-rooms) for the workload, timings and reproduction command.
