@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+import asyncio
+from contextlib import asynccontextmanager
+from time import monotonic
+from ingestion import Ingestion, InvalidCredential, metrics
+from psycopg_pool import PoolTimeout
+from psycopg.errors import QueryCanceled
 import base64
 import hashlib
 import json
@@ -33,7 +39,7 @@ ROOM_VIEWERS: dict[str, set[str]] = defaultdict(set)
 SID_TO_USER: dict[str, str] = {}
 SID_TO_ROOMS: dict[str, set[str]] = defaultdict(set)
 INFO, DEBUG, WARNING, ERROR = logger.info, logger.debug, logger.warning, logger.error
-MAX_QUEUE_SIZE = 100_000
+
 
 
 class Message(BaseModel):
@@ -87,7 +93,14 @@ class OrgRoomCreateRequest(BaseModel):
     visibility: str = "private"
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app):
+    async with ingestion.pool:
+        yield
+    PDB.close_connection()
+
+
+app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_SOCKET_ORIGINS,
@@ -111,6 +124,7 @@ sio_app = socketio.ASGIApp(
 
 GroqClient = Groq()
 PDB = DB()
+ingestion = Ingestion(PDB)
 
 
 def _base_url() -> str:
@@ -677,9 +691,9 @@ def read_root():
 
 
 @app.get("/api/rooms")
-async def list_rooms(request: Request):
+def list_rooms(request: Request):
     user = _require_auth_user(request)
-    rooms = await PDB.list_rooms_for_user(user.get("username"))
+    rooms = PDB.list_rooms_for_user(user.get("username"))
     return {"rooms": rooms}
 
 
@@ -813,39 +827,36 @@ def remove_org_member(org_name: str, member_username: str, request: Request):
     return {"status": "success", "organisation": PDB.get_organisation(org_name)}
 
 
+async def _publish(room, username, event, sid=None, key_hash=None):
+    row = await ingestion.store(room, username, event.model_dump(), key_hash)
+    start = monotonic()
+    await sio.emit("log", row, room=room, skip_sid=sid)
+    metrics.debug("log id=%s broadcast_ms=%.2f", row["id"], (monotonic()-start)*1000)
+    return row["id"]
+
+
 @app.post("/api/logs")
-async def log_entry(log: LogEntry, room: str = None, request: Request = None) -> Dict[str, str]:
-    """
-    Endpoint to receive log entries and process them.
-    """
-    if not room:
-        return {"status": "error", "message": "Room ID is required"}
-
-    auth_token = _extract_auth_token(request) if request else None
-    auth_user = _resolve_auth_user(auth_token)
-    if not auth_user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication is required to post logs to this endpoint. Try: login()")
-
-    if not PDB.can_access_room(room, username=auth_user.get("username"), require_write=True):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have write access to this room")
-
+async def log_entry(log: LogEntry, request: Request, room: str):
+    token = _extract_auth_token(request)
+    username = key_hash = None
+    if token and token.startswith("lmk_"):
+        key_hash = hashlib.sha256(token.encode()).hexdigest()
+    else:
+        user = await asyncio.to_thread(_require_auth_user, request)
+        username = user["username"]
     try:
-        payload = {
-            "room": room,
-            "log": log,
-            "user": auth_user.get("username", log.user),
-            "timestamp": datetime.now(UTC).isoformat()
-        }
-
-        log = PDB.add_log(room, payload)
-        await sio.emit("log", log, room=room)
-        return {"status": "success"}
-    except Exception as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to process log entry: {e}")
+        event_id = await _publish(room, username, log, key_hash=key_hash)
+        return {"status": "success", "id": event_id}
+    except InvalidCredential:
+        raise HTTPException(401, "Invalid API key")
+    except PermissionError:
+        raise HTTPException(403, "No write access to room")
+    except (TimeoutError, PoolTimeout, QueryCanceled):
+        raise HTTPException(503, "Ingestion busy")
 
 
 @app.get("/api/logs")
-def get_logs_via_http(room_id: str, request: Request):
+def get_logs_via_http(room_id: str, request: Request, page: int = 1, include_total: bool = True):
     """
     Gets log entries in a room
     :param room_id: the room from which the logs live
@@ -858,7 +869,7 @@ def get_logs_via_http(room_id: str, request: Request):
     if not PDB.can_access_room(room_id, username=username, require_write=False):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this room")
 
-    return PDB.get_logs(room_id)
+    return PDB.get_logs(room_id, page=page, include_total=include_total)
 
 
 @sio.event
@@ -869,12 +880,15 @@ async def connect(sid, environ, auth):
         cookies = {c.split("=", 1)[0]: c.split("=", 1)[1] for c in cookie_extract if "=" in c}
         token = cookies.get(AUTH_COOKIE_NAME)
 
-    auth_user = _resolve_auth_user(token)
+    auth_user = await asyncio.to_thread(_resolve_auth_user, token)
     if token and not auth_user:
         return False
 
     else:
-        await sio.save_session(sid, {"auth_user": auth_user})
+        await sio.save_session(sid, {
+            "auth_user": auth_user,
+            "key_hash": hashlib.sha256(token.encode()).hexdigest() if token and token.startswith("lmk_") else None,
+        })
 
 
 @sio.event
@@ -896,9 +910,9 @@ async def join(sid, data: dict) -> None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Room ID is required")
 
     session = await sio.get_session(sid)
-    username = session.get("auth_user", {}).get("username")
-    if not PDB.can_access_room(room_id, username=username, require_write=False):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this room")
+    username = (session.get("auth_user") or {}).get("username")
+    if not await asyncio.to_thread(PDB.can_access_room, room_id, username=username, require_write=False):
+        return {"status": "error", "message": "No access to room"}
 
     await sio.enter_room(sid, str(room_id))
     SID_TO_ROOMS[sid].add(str(room_id))
@@ -916,9 +930,9 @@ async def leave(sid, data: dict) -> None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Room ID is required")
 
     session = await sio.get_session(sid)
-    username = session.get("auth_user", {}).get("username")
-    if not PDB.can_access_room(room_id, username=username, require_write=False):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this room")
+    username = (session.get("auth_user") or {}).get("username")
+    if not await asyncio.to_thread(PDB.can_access_room, room_id, username=username, require_write=False):
+        return {"status": "error", "message": "No access to room"}
 
     await sio.leave_room(sid, str(room_id))
     SID_TO_ROOMS[sid].discard(str(room_id))
@@ -931,24 +945,27 @@ async def leave(sid, data: dict) -> None:
 
 
 @sio.event
-async def log(sid, payload: dict) -> dict | None:
-    room_id = str(payload.get("room")) if "room" in payload else None
-    if not room_id:
+async def log(sid, payload: dict):
+    if not isinstance(payload, dict) or not isinstance(payload.get("room"), str) or not payload["room"]:
         return {"status": "error", "message": "Room ID is required"}
-
-    log = payload.get("data", {})
     session = await sio.get_session(sid)
-    auth_user = session.get("auth_user")
-    if not await PDB.can_access_room(room_id, username=auth_user.get("username"), require_write=True):
-        return {"status": "error", "message": "You do not have write access to this room"}
-
-    LogEntry.model_validate(log)
+    user = session.get("auth_user")
+    if not user:
+        return {"status": "error", "message": "Authentication required"}
     try:
-        log = PDB.add_log(room_id, log)
-        await sio.emit("log", log, room=room_id, skip_sid=sid)
-        return {"status": "queued"}
-    except Exception as e:
-        return {"status": "error", "message": f"Failed to process log entry: {e}"}
+        event = LogEntry.model_validate(payload.get("data"))
+        event_id = await _publish(payload["room"], user["username"], event, sid, session.get("key_hash"))
+        # Existing clients expect queued. A successful ack now carries a persisted ID.
+        return {"status": "queued", "persisted": True, "id": event_id}
+    except ValueError:
+        return {"status": "error", "message": "Invalid log"}
+    except PermissionError:
+        return {"status": "error", "message": "No write access to room"}
+    except (TimeoutError, PoolTimeout, QueryCanceled):
+        return {"status": "error", "message": "Ingestion busy"}
+    except Exception:
+        metrics.exception("Failed to process log")
+        return {"status": "error", "message": "Failed to process log"}
 
 
 @sio.event
@@ -962,17 +979,13 @@ async def get_logs(sid: str, conf: dict = {}) -> dict | None:
     if not room_id:
         return {"status": "error", "message": "Room ID is required"}
 
-    room = PDB.get_room(room_id)
-    if not room:
-        return {"status": "error", "message": f"Room {room_id} does not exist"}
-
     session = await sio.get_session(sid)
     auth_user = session.get("auth_user") if session else None
     username = auth_user.get("username") if auth_user else None
-    if not await PDB.can_access_room(room_id, username=username, require_write=False):
+    if not await asyncio.to_thread(PDB.can_access_room, room_id, username=username, require_write=False):
         return {"status": "error", "message": "You do not have access to this room"}
 
-    logs = PDB.get_logs(room_id)
+    logs = await asyncio.to_thread(PDB.get_logs, room_id, include_total=conf.get("include_total", True))
     await sio.emit("logs", logs, to=sid)
 
 
@@ -987,17 +1000,17 @@ async def clear_logs(sid: str, room_id: str) -> dict:
         if not room_id:
             return {"status": "error", "message": "Room ID is required"}
 
-        room = PDB.get_room(room_id)
+        room = await asyncio.to_thread(PDB.get_room, room_id)
         if not room:
             return {"status": "error", "message": f"Room {room_id} does not exist"}
 
         session = await sio.get_session(sid)
         auth_user = session.get("auth_user") if session else None
         username = auth_user.get("username") if auth_user else None
-        if not PDB.can_access_room(room_id, username=username, require_write=True):
+        if not await asyncio.to_thread(PDB.can_access_room, room_id, username=username, require_write=True):
             return {"status": "error", "message": "You do not have write access to this room"}
 
-        PDB.clear_logs(room_id, username)
+        await asyncio.to_thread(PDB.clear_logs, room_id, username)
         await sio.emit("logs_cleared", {"room": room_id, "username": username}, skip_sid=sid, room=room_id)
         return {"status": "success", "message": "Logs cleared successfully"}
     except Exception as e:

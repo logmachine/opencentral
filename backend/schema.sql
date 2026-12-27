@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS logs (
     level TEXT NOT NULL,
     module TEXT NOT NULL,
     message TEXT NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '3 days'),
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '365 days'),
     size_bytes INTEGER NOT NULL DEFAULT 0
 );
 
@@ -67,34 +67,8 @@ CREATE INDEX idx_logs_room_module ON logs (room, module);
 CREATE INDEX idx_logs_message_trgm ON logs USING GIN (message gin_trgm_ops);  -- fast text search
 
 -- =============================================
--- TRIGGER: Update room timestamp
--- =============================================
+\ir migrations/001_ingestion.sql
 
-CREATE OR REPLACE FUNCTION update_room_timestamp()
-RETURNS TRIGGER AS $$
-BEGIN
-    UPDATE rooms SET updated_at = NOW() WHERE room = NEW.room;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trigger_update_room_ts
-AFTER INSERT ON logs
-FOR EACH ROW EXECUTE FUNCTION update_room_timestamp();
-
--- =============================================
--- RETENTION CLEANUP (Time-based per room type)
--- =============================================
-
-CREATE OR REPLACE FUNCTION cleanup_expired_logs()
-RETURNS void AS $$
-BEGIN
-    DELETE FROM logs 
-    WHERE expires_at < NOW();
-END;
-$$ LANGUAGE plpgsql;
-
--- =============================================
 -- VIEWS
 -- =============================================
 
@@ -117,7 +91,6 @@ ORDER BY usage_percent DESC;
 -- CRON JOBS
 -- =============================================
 
-SELECT cron.schedule('daily-retention',     '0 3 * * *', 'SELECT cleanup_expired_logs();');
 SELECT cron.schedule('daily-retention-cleanup', '30 3 * * *', $$
     DELETE FROM users WHERE updated_at < NOW() - INTERVAL '7 days';
 $$);

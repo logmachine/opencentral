@@ -128,7 +128,7 @@ async function loadRoom(useCache = true) {
     Object.keys(users).forEach(key => delete users[key])
     socket.emit('join', { room: normalizedRoom })
     localStorage.setItem('lastRoom', normalizedRoom)
-    socket.emit('get_logs', { room: normalizedRoom }, (response) => {
+    socket.emit('get_logs', { room: normalizedRoom, include_total: false }, (response) => {
       if (response?.status === 'error') {
         addToast(response.message, { type: 'error', duration: 5000 })
       }
@@ -456,7 +456,7 @@ if (!auth.state.loaded) {
             <div class="space-y-3">
               <div
                 v-for="log in getLogsByLevel(level)"
-                :key="log.timestamp.getTime()"
+                :key="log.id ?? log.timestamp.getTime()"
                 class="bg-white dark:bg-gray-900 rounded-2xl p-5 shadow-sm border border-gray-100 dark:border-gray-700 hover:shadow-md transition-all"
               >
                 <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-4">

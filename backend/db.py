@@ -425,7 +425,6 @@ class DB:
                 "display_name": display_name,
                 "avatar_url": avatar_url,
                 "type": "standard", # default to standard user, can be updated to premium/admin later
-                "api_keys": [],
                 "updated_at": datetime.now(UTC).isoformat(),
             }
             cur.execute(
@@ -462,145 +461,54 @@ class DB:
         return self._user_row_to_dict({"username": username, "data": data, "updated_at": datetime.now(UTC)})
 
     def create_api_key_for_user(self, username, label="Default key"):
-        conn = self.connect()
-        if conn is None:
-            raise RuntimeError("Database connection unavailable")
-
-        with conn.cursor() as cur:
-            cur.execute("SELECT username, data FROM users WHERE username = %s LIMIT 1", (username,))
-            row = cur.fetchone()
-            if not row:
-                raise ValueError("User not found")
-
-            key_id = secrets.token_hex(8)
-            api_key = f"lmk_{secrets.token_urlsafe(32)}"
-            key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-            key_preview = f"{api_key[:10]}...{api_key[-4:]}"
-            created_at = datetime.now(UTC).isoformat()
-
-            data = row.get("data") or {}
-            api_keys = data.get("api_keys") or []
-            api_keys.append(
-                {
-                    "id": key_id,
-                    "label": label or f"Key {len(api_keys) + 1}",
-                    "key_hash": key_hash,
-                    "key_preview": key_preview,
-                    "created_at": created_at,
-                    "last_used_at": None,
-                }
-            )
-            data["api_keys"] = api_keys
-            data["updated_at"] = datetime.now(UTC).isoformat()
-
-            cur.execute(
-                "UPDATE users SET data = %s::jsonb, updated_at = NOW() WHERE username = %s",
-                (Json(data), username),
-            )
-
-            return {
-                "id": key_id,
-                "label": label or f"Key {len(api_keys)}",
-                "key_preview": key_preview,
-                "created_at": created_at,
-                "api_key": api_key,
-            }
+        token = f"lmk_{secrets.token_urlsafe(32)}"
+        with self.connect().cursor() as cur:
+            cur.execute("""
+                INSERT INTO api_keys(id,username,label,key_hash,key_preview)
+                VALUES (%s,%s,%s,%s,%s)
+                RETURNING id,label,key_preview,created_at::text
+            """, (secrets.token_hex(8), username, label or "Default key",
+                  hashlib.sha256(token.encode()).hexdigest(), f"{token[:10]}...{token[-4:]}"))
+            return {**cur.fetchone(), "api_key": token}
 
     def list_api_keys_for_user(self, username):
-        conn = self.connect()
-        if conn is None:
-            return []
-
-        with conn.cursor() as cur:
-            cur.execute("SELECT data FROM users WHERE username = %s LIMIT 1", (username,))
-            row = cur.fetchone()
-            if not row:
-                return []
-
-            data = row.get("data") or {}
-            keys = []
-            for key in data.get("api_keys", []):
-                keys.append(
-                    {
-                        "id": key.get("id"),
-                        "label": key.get("label", "Default key"),
-                        "key_preview": key.get("key_preview", ""),
-                        "created_at": key.get("created_at"),
-                        "last_used_at": key.get("last_used_at"),
-                    }
-                )
-            return keys
+        with self.connect().cursor() as cur:
+            cur.execute("""
+                SELECT id,label,key_preview,created_at::text,last_used_at::text
+                FROM api_keys WHERE username=%s ORDER BY created_at
+            """, (username,))
+            return cur.fetchall()
 
     def revoke_api_key_for_user(self, username, key_id):
-        conn = self.connect()
-        if conn is None:
-            return False
+        with self.connect().cursor() as cur:
+            cur.execute("DELETE FROM api_keys WHERE username=%s AND id=%s", (username, key_id))
+            return cur.rowcount == 1
 
-        with conn.cursor() as cur:
-            cur.execute("SELECT data FROM users WHERE username = %s LIMIT 1", (username,))
-            row = cur.fetchone()
-            if not row:
-                return False
-
-            data = row.get("data") or {}
-            api_keys = data.get("api_keys", [])
-            filtered = [k for k in api_keys if k.get("id") != key_id]
-            if len(filtered) == len(api_keys):
-                return False
-
-            data["api_keys"] = filtered
-            data["updated_at"] = datetime.now(UTC).isoformat()
-            cur.execute(
-                "UPDATE users SET data = %s::jsonb, updated_at = NOW() WHERE username = %s",
-                (Json(data), username),
-            )
-            return True
+    LOOKUP_KEY = """
+    WITH matched AS (
+        SELECT username,id FROM api_keys WHERE key_hash=%s
+    ), touched AS (
+        UPDATE api_keys SET last_used_at=now()
+        WHERE id IN (SELECT id FROM matched)
+        AND (last_used_at IS NULL OR last_used_at < now()-interval '1 minute')
+        RETURNING username
+    ), active AS (
+        UPDATE users SET updated_at=now()
+        WHERE username IN (SELECT username FROM touched)
+        AND updated_at < now()-interval '1 hour'
+    )
+    SELECT u.username,u.data,u.updated_at FROM users u
+    JOIN matched m ON m.username=u.username
+    """
 
     def resolve_user_by_api_key(self, api_key):
         if not api_key:
             return None
+        with self.connect().cursor() as cur:
+            cur.execute(self.LOOKUP_KEY, (hashlib.sha256(api_key.encode()).hexdigest(),))
+            return self._user_row_to_dict(cur.fetchone())
 
-        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-        conn = self.connect()
-        if conn is None:
-            return None
-
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT username, data, updated_at
-                FROM users
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM jsonb_array_elements(COALESCE(data->'api_keys', '[]'::jsonb)) k
-                    WHERE k->>'key_hash' = %s
-                )
-                LIMIT 1
-                """,
-                (key_hash,),
-            )
-            row = cur.fetchone()
-            if not row:
-                return None
-
-            data = row.get("data") or {}
-            changed = False
-            for key in data.get("api_keys", []):
-                if key.get("key_hash") == key_hash:
-                    key["last_used_at"] = datetime.now(UTC).isoformat()
-                    changed = True
-                    break
-
-            if changed:
-                data["updated_at"] = datetime.now(UTC).isoformat()
-                cur.execute(
-                    "UPDATE users SET data = %s::jsonb, updated_at = NOW() WHERE username = %s",
-                    (Json(data), row["username"]),
-                )
-
-            return self._user_row_to_dict({"username": row["username"], "data": data, "updated_at": datetime.now(UTC)})
-
-    async def list_rooms_for_user(self, username: str, limit: int = 200):
+    def list_rooms_for_user(self, username: str, limit: int = 200):
         if not username:
             return []
 
@@ -611,23 +519,23 @@ class DB:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT room, room_type, max_log_size, owner_type, owner_id, visibility,
-                       COALESCE(shared_with, '[]'::jsonb) AS shared_with, updated_at
-                FROM rooms
-                ORDER BY updated_at DESC
+                SELECT r.*, o.members, u.data->>'type' AS user_type
+                FROM rooms r LEFT JOIN organisations o ON r.owner_type='org' AND o.name=r.owner_id
+                LEFT JOIN users u ON u.username=%s
+                ORDER BY r.updated_at DESC
                 LIMIT %s
                 """,
-                (limit,),
+                (username, limit),
             )
             rows: list[dict] = cur.fetchall() or []
 
         rooms = []
         for row in rows:
             room_id = row.get("room")
-            if not await self.can_access_room(room_id, username=username, require_write=False):
+            if not self.has_access(row, username, False):
                 continue
 
-            can_write = await self.can_access_room(room_id, username=username, require_write=True)
+            can_write = self.has_access(row, username, True)
             rooms.append(
                 {
                     "room": room_id,
@@ -680,40 +588,31 @@ class DB:
                 "updated_at": row.get("updated_at"),
             }
 
-    async def can_access_room(self, room_id: str, username: str | None = None, require_write: bool = False) -> bool:
+    def can_access_room(self, room_id, username=None, require_write=False):
         room = self.get_room(room_id)
         if not room:
             return False
+        if username:
+            room["user_type"] = "admin" if self._is_admin_username(username) else None
+            if room["owner_type"] == "org":
+                org = self.get_organisation(room["owner_id"])
+                room["members"] = (org or {}).get("members", [])
+        return self.has_access(room, username, require_write)
 
+    def has_access(self, room, username, require_write):
         if not require_write and room.get("visibility") == "public":
             return True
-
         if not username:
             return False
-
-        if self._is_admin_username(username):
+        if room.get("user_type") == "admin":
             return True
-
-        owner_type = room.get("owner_type")
-        owner_id = room.get("owner_id")
-
-        if owner_type == "user" and owner_id == username:
+        if room["owner_type"] == "user" and room["owner_id"] == username:
             return True
-
-        if owner_type == "org":
-            conn = self.connect()
-            if conn is None:
-                return False
-            with conn.cursor() as cur:
-                cur.execute("SELECT members FROM organisations WHERE name = %s LIMIT 1", (owner_id,))
-                org = cur.fetchone()
-                if org:
-                    role = self._org_member_role(org.get("members") or [], username)
-                    if role and (not require_write or role in {"owner", "admin", "developer"}):
-                        return True
-
-        shared_with = room.get("shared_with") or []
-        return self._extract_shared_access(shared_with, username, require_write)
+        if room["owner_type"] == "org":
+            role = self._org_member_role(room.get("members"), username)
+            if role and (not require_write or role in {"owner", "admin", "developer"}):
+                return True
+        return self._extract_shared_access(room["shared_with"], username, require_write)
 
     def create_room(self, room_id, owner_type="user", owner_id=None, room_type=None, visibility="private"):
         if self.get_room(room_id):
@@ -857,58 +756,6 @@ class DB:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM rooms WHERE room = %s", (room_id,))
 
-    def add_log(self, room_id: str, log_entry: dict, custom_expires_days: int | None = None):
-        """
-        Add a log entry to a room.
-        - Uses room's retention policy by default
-        - You can override expiry with custom_expires_days
-        """
-        conn = self.connect()
-        if conn is None:
-            raise RuntimeError("Database connection unavailable")
-
-        with conn.cursor() as cur:
-            try:
-                cur.execute("""
-                    SELECT room
-                    FROM rooms
-                    WHERE room = %s
-                """, (room_id,))
-
-                room = cur.fetchone()
-                if not room:
-                    raise ValueError("Room does not exist")
-
-                if custom_expires_days is not None:
-                    retention_days = int(custom_expires_days)
-                else:
-                    retention_days = 365
-
-                # Insert log
-                cur.execute("""
-                    INSERT INTO logs (room, expires_at, username, avatar_url, level, module, message, timestamp, size_bytes)
-                    VALUES (
-                        %s, NOW() + (%s * INTERVAL '1 day'), %s,
-                        (SELECT data ->> 'avatar_url' FROM users WHERE username = %s),
-                        %s, %s, %s, %s,
-                        octet_length(%s::text)
-                    )
-                    RETURNING username, avatar_url, level, module, message, timestamp::text
-                """, (
-                    room_id,
-                    retention_days,
-                    log_entry.get('user'), log_entry.get('user'),
-                    log_entry.get('level'), log_entry.get('module'),
-                    log_entry.get('message'), log_entry.get('timestamp'),
-                    Json(log_entry)
-                ))
-
-                return cur.fetchone()
-
-            except Exception as e:
-                logger.error(f"Failed to add log to {room_id}: {e}")
-                raise
-
     def clear_logs(self, room_id: str, username: str | None):
         conn = self.connect()
         if conn is None:
@@ -921,7 +768,7 @@ class DB:
                 cur.execute("DELETE FROM logs WHERE room = %s", (room_id,))
 
     def get_logs(self, room_id: str, page: int = 1, per_page: int = 100, 
-             newest_first: bool = True, filters: dict | None = None):
+             newest_first: bool = True, filters: dict | None = None, include_total=True):
         """
         Get logs with pagination + optional filtering (Premium rooms only for now)
         """
@@ -934,13 +781,6 @@ class DB:
             return {"logs": [], "total_logs": 0}
 
         with conn.cursor() as cur:
-            # Get room type
-            cur.execute("SELECT room_type FROM rooms WHERE room = %s", (room_id,))
-            room = cur.fetchone()
-            if not room:
-                return {"logs": [], "total_logs": 0}
-
-
             # Build filter if premium + filters exist
             filter_sql = sql.SQL("")
             filter_params = []
@@ -957,11 +797,14 @@ class DB:
                     {}
                 """).format(filter_sql)
 
-            data_query = sql.SQL("""SELECT username, level, module, message, timestamp::text, avatar_url {}
-                                 ORDER BY timestamp {} LIMIT %s OFFSET %s""").format(base_query, order_dir)
+            data_query = sql.SQL("""SELECT id, username, level, module, message, timestamp::text, avatar_url {}
+                                 ORDER BY logs.timestamp {}, id {} LIMIT %s OFFSET %s""").format(base_query, order_dir, order_dir)
             params = [room_id] + filter_params + [per_page, offset]
             cur.execute(data_query, params)
             logs = cur.fetchall()
+
+            if not include_total:
+                return {"logs": logs, "page": page, "per_page": per_page, "room": room_id}
 
             # Total count (with same filters)
             count_query = sql.SQL("SELECT COUNT(*) AS count {}").format(base_query)
@@ -1088,7 +931,6 @@ class DB:
             data = {
                 "type": "admin",
                 "display_name": "Administrator",
-                "api_keys": [],
                 "created_at": datetime.now(UTC).isoformat(),
                 "updated_at": datetime.now(UTC).isoformat(),
             }

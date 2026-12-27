@@ -231,6 +231,7 @@ setup_database_schema() {
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -f "$schema_file"
     # Ensure the app role owns objects created by the schema so it can manage indexes.
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS users OWNER TO \"$USER\";"
+    sudo -u postgres psql -d central -v ON_ERROR_STOP=1 -c "ALTER TABLE api_keys OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS rooms OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS logs OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER SEQUENCE IF EXISTS users_id_seq OWNER TO \"$USER\";"
