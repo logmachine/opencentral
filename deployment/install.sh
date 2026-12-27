@@ -13,6 +13,22 @@
 
 set -euo pipefail
 
+# Independent single-process listeners let nginx keep polling sessions on one worker.
+stop_additional_workers() {
+  local unit
+  for unit in /etc/systemd/system/multi-user.target.wants/central_api@*.service; do
+    [[ -L "$unit" ]] || continue
+    sudo systemctl disable --now "$(basename "$unit")"
+  done
+  sudo rm -f /etc/systemd/system/central_api@.service
+}
+
+api_workers=${LOG_WORKERS:-1}
+if [[ ! $api_workers =~ ^([1-9]|1[0-6])$ ]]; then
+  echo "LOG_WORKERS must be between 1 and 16" >&2
+  exit 1
+fi
+
 command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
@@ -172,6 +188,7 @@ run_uninstall() {
   fi
 
   echo -e "${BBlue}Stopping LogMachine services...${Color_Off}"
+  stop_additional_workers
   sudo systemctl stop central_api central_client >/dev/null 2>&1 || true
   sudo systemctl disable central_api central_client >/dev/null 2>&1 || true
 
@@ -227,10 +244,11 @@ setup_database_schema() {
     sudo -u postgres psql -d central -c "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO \"$USER\";"
     sudo -u postgres psql -d central -c "GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO \"$USER\";"
     sudo -u postgres psql -d central -c "GRANT ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA public TO \"$USER\";"
-    # Dump schema
+    # Install the schema before transferring ownership, including new tables.
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -f "$schema_file"
     # Ensure the app role owns objects created by the schema so it can manage indexes.
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS users OWNER TO \"$USER\";"
+    sudo -u postgres psql -d central -v ON_ERROR_STOP=1 -c "ALTER TABLE organisations OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=1 -c "ALTER TABLE api_keys OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS rooms OWNER TO \"$USER\";"
     sudo -u postgres psql -d central -v ON_ERROR_STOP=0 -c "ALTER TABLE IF EXISTS logs OWNER TO \"$USER\";"
@@ -359,7 +377,7 @@ Group=www-data
 WorkingDirectory=$workspace_root/backend
 Environment=SERVER_DOMAIN=$scheme$server_domain
 Environment=DATABASE_URL=postgresql:///central
-ExecStart=$selected_venv/bin/python3 -m uvicorn app:sio_app --host 0.0.0.0 --port 5040 --workers 1 --log-level info
+ExecStart=$selected_venv/bin/python3 -m uvicorn app:sio_app --host 127.0.0.1 --port 5040 --workers 1 --log-level info
 StandardOutput=append:/var/log/central/api.log
 StandardError=append:/var/log/central/api-error.log
 
@@ -387,7 +405,15 @@ WantedBy=multi-user.target
 EOF
 )
 
+  local worker port upstream=""
+  for ((worker=0; worker<api_workers; worker++)); do
+    port=$((5040+worker))
+    upstream+=" server 127.0.0.1:$port;"
+  done
+
   central_nginx_config="
+  upstream central_http { $upstream }
+  upstream central_socket { ip_hash; $upstream }
   server {
     listen 80;
     server_name $server_domain;
@@ -397,10 +423,16 @@ EOF
     }
     location /api {
       include proxy_params;
+      proxy_pass http://central_http;
+    }
+    location /api/socket.io {
+      include proxy_params;
+      proxy_buffering off;
+      proxy_read_timeout 90s;
       proxy_http_version 1.1;
       proxy_set_header Upgrade \$http_upgrade;
       proxy_set_header Connection \"upgrade\";
-      proxy_pass http://0.0.0.0:5040;
+      proxy_pass http://central_socket;
     }
   }
   "
@@ -410,6 +442,8 @@ EOF
   cd "$workspace_root"
 
   sudo tee /etc/nginx/conf.d/central.conf >/dev/null <<< "$central_nginx_config"
+  stop_additional_workers
+  echo "${central_api/--port 5040/--port %i}" | sudo tee /etc/systemd/system/central_api@.service >/dev/null
   echo "$central_api" | sudo tee /etc/systemd/system/central_api.service >/dev/null
   echo "$central_frontend" | sudo tee /etc/systemd/system/central_client.service >/dev/null
 
@@ -421,7 +455,10 @@ EOF
   sudo systemctl enable central_client
   sudo service nginx restart
   sudo service postgresql start
-  sudo service central_api start
+  sudo systemctl restart central_api
+  for ((worker=1; worker<api_workers; worker++)); do
+    sudo systemctl enable --now "central_api@$((5040+worker)).service"
+  done
   sudo service central_client start
 
   # Wait for backend to be ready

@@ -68,6 +68,7 @@ CREATE INDEX idx_logs_message_trgm ON logs USING GIN (message gin_trgm_ops);  --
 
 -- =============================================
 \ir migrations/001_ingestion.sql
+\ir migrations/002_delivery.sql
 
 -- VIEWS
 -- =============================================

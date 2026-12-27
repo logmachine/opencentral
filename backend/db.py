@@ -768,7 +768,7 @@ class DB:
                 cur.execute("DELETE FROM logs WHERE room = %s", (room_id,))
 
     def get_logs(self, room_id: str, page: int = 1, per_page: int = 100, 
-             newest_first: bool = True, filters: dict | None = None, include_total=True):
+             newest_first: bool = True, filters: dict | None = None, include_total=True, before_id=None):
         """
         Get logs with pagination + optional filtering (Premium rooms only for now)
         """
@@ -788,6 +788,10 @@ class DB:
             if filters:
                 filter_sql, filter_params = self._build_filter_sql(filters)
 
+            if before_id is not None:
+                filter_sql += sql.SQL(" AND id < %s")
+                filter_params.append(before_id)
+                offset = 0
             # Main query
             order_dir = sql.SQL("DESC") if newest_first else sql.SQL("ASC")
             base_query = sql.SQL("""
@@ -797,14 +801,16 @@ class DB:
                     {}
                 """).format(filter_sql)
 
-            data_query = sql.SQL("""SELECT id, username, level, module, message, timestamp::text, avatar_url {}
-                                 ORDER BY logs.timestamp {}, id {} LIMIT %s OFFSET %s""").format(base_query, order_dir, order_dir)
-            params = [room_id] + filter_params + [per_page, offset]
+            data_query = sql.SQL("""SELECT id, username, level, module, message, timestamp::text, avatar_url, context {}
+                                 ORDER BY id {} LIMIT %s OFFSET %s""").format(base_query, order_dir)
+            params = [room_id] + filter_params + [per_page + 1, offset]
             cur.execute(data_query, params)
             logs = cur.fetchall()
+            cursor = logs[per_page-1]["id"] if len(logs) > per_page else None
+            logs = logs[:per_page]
 
             if not include_total:
-                return {"logs": logs, "page": page, "per_page": per_page, "room": room_id}
+                return {"logs": logs, "next_cursor": cursor, "page": page, "per_page": per_page, "room": room_id}
 
             # Total count (with same filters)
             count_query = sql.SQL("SELECT COUNT(*) AS count {}").format(base_query)
@@ -813,6 +819,7 @@ class DB:
 
             return {
                 "logs": logs,
+                "next_cursor": cursor,
                 "page": page,
                 "per_page": per_page,
                 "total_logs": total,

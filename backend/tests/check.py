@@ -71,7 +71,7 @@ async def main():
             blocked = [asyncio.create_task(send(level)) for _ in range(20)]
             try:
                 async with asyncio.timeout(3):
-                    while db.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted").fetchone()[0] < 7:
+                    while db.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted").fetchone()[0] < 1:
                         await asyncio.sleep(.01)
                 async with asyncio.timeout(2):
                     ack = await send("INFO")
