@@ -49,11 +49,15 @@ reopening traffic. Restore matching database and code backups together for a ful
 | LOG_POOL_MIN | 2 | Initial PostgreSQL connections per worker |
 | LOG_POOL_MAX | 8 | Ingestion connections per worker |
 | LOG_BATCH | 50 | Maximum records per insert |
-| LOG_FLUSH_MS | 5 | Maximum intentional coalescing delay in milliseconds |
+| LOG_FLUSH_MS | 0 | Optional wait in milliseconds for subsequent partial batches |
 | LOG_PENDING | 4096 | Pending records per worker, including active batches |
 | LOG_EVENT_BYTES | 262144 | Maximum serialized event size |
 | LOG_PENDING_BYTES | 33554432 | Worker budget for serialized pending events |
 | LOG_WORKERS | 1 | Installer setting for independent API processes |
+
+The first write on an idle stream runs immediately. By default each subsequent insert
+uses up to 50 records already waiting. A positive flush delay can trade latency for
+fuller batches. See [performance measurements](PERFORMANCE.md) for the comparison.
 
 Each worker drains a FIFO per room, credential and severity class. Unknown levels share
 one class. The database assigns IDs and history uses descending ID order. Independent
@@ -125,7 +129,7 @@ CHROMIUM=/usr/bin/chromium bash backend/tests/run.sh backend dashboard
 TRGM=1 RATES="100 500 1000 2000 5000" bash backend/tests/run.sh ../central-phase2/backend load
 TRGM=1 RATES="100 500 1000 2000 5000" bash backend/tests/run.sh backend load
 TRGM=1 bash backend/tests/run.sh backend scale
-RATES=1000 DURATION=1800 bash backend/tests/run.sh backend load
+LOG_FLUSH_MS=5 RATES=1000 DURATION=1800 bash backend/tests/run.sh backend load
 ```
 
 The scale test uses four independent client processes, each targeting a different worker and room at 1,250 events per second. All workers share PostgreSQL and Redis.

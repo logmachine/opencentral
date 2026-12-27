@@ -54,7 +54,7 @@ class Ingestion:
         if not 1 <= self.max_event_bytes <= self.max_bytes:
             raise ValueError("Require 1 <= LOG_EVENT_BYTES <= LOG_PENDING_BYTES")
         self.batch = int(os.getenv("LOG_BATCH", "50"))
-        self.delay = float(os.getenv("LOG_FLUSH_MS", "5")) / 1000
+        self.delay = float(os.getenv("LOG_FLUSH_MS", "0")) / 1000
         if self.limit < 8 or not 1 <= self.batch <= 500 or not 0 <= self.delay <= 1:
             raise ValueError("Invalid pending, batch or flush setting")
         self.streams = {}
@@ -124,9 +124,13 @@ class Ingestion:
     async def _consume(self, stream, publish):
         room, username, key_hash, lane = stream
         queue = self.streams[stream]
+        # An idle stream should not pay the coalescing delay. When more work
+        # arrives during a write, allow a partial batch to fill behind it.
+        first = True
         while queue:
-            if len(queue) < self.batch:
+            if not first and len(queue) < self.batch:
                 await asyncio.sleep(max(0, self.delay - (monotonic() - queue[0][3])))
+            first = False
             items = [queue.popleft() for _ in range(min(len(queue), self.batch))]
             try:
                 remaining = 10 - (monotonic() - items[0][3])
