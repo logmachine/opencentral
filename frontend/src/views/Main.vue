@@ -1,5 +1,6 @@
 <script setup>
-import { ref, reactive, computed, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onBeforeUnmount, shallowRef, watch } from 'vue'
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useRoute } from 'vue-router'
 import router from '@/router'
 import { io } from 'socket.io-client'
@@ -35,7 +36,88 @@ const socket = io(apiUrl.origin, {
   withCredentials: true,
 })
 
-const users = reactive({})
+const buffer = shallowRef([])
+const users = computed(() => {
+  const result = Object.create(null)
+  for (const log of buffer.value) {
+    const name = log.username
+    result[name] ??= { name, avatar: log.avatar_url, logs: [] }
+    result[name].logs.push(log)
+  }
+  return result
+})
+const cursor = ref(null)
+const history = ref(false)
+const loading = ref(false)
+const limit = 2000
+const pending = new Map()
+let flushTimer
+let generation = 0
+let activeRoom
+
+function resetBuffer() {
+  generation++
+  clearTimeout(flushTimer)
+  flushTimer = null
+  pending.clear()
+  buffer.value = []
+  cursor.value = null
+  history.value = false
+  loading.value = false
+}
+
+function replaceRows(rows) {
+  buffer.value = rows
+  if (!users.value[selectedUser.value]) selectedUser.value = rows[0]?.username ?? null
+}
+
+function normalize(row) {
+  return { ...row, username: row.username || row.user || 'unknown', timestamp: new Date(row.timestamp) }
+}
+
+function flush() {
+  clearTimeout(flushTimer)
+  flushTimer = null
+  if (!pending.size || history.value) return
+  const merged = new Map(buffer.value.map(log => [log.id, log]))
+  for (const [id, log] of pending) merged.set(id, log)
+  pending.clear()
+  const rows = Array.from(merged.values()).sort((a, b) => b.id - a.id)
+  if (rows.length > limit) cursor.value = rows[limit - 1].id
+  replaceRows(rows.slice(0, limit))
+}
+
+async function page(before = null) {
+  if (loading.value || !activeRoom) return
+  const version = generation
+  loading.value = true
+  if (!before) history.value = false
+  try {
+    const query = new URLSearchParams({ room_id: activeRoom, include_total: 'false' })
+    if (before) query.set('before_id', before)
+    const data = await apiGet('/logs?' + query)
+    if (generation !== version) return
+    history.value = Boolean(before)
+    cursor.value = data.next_cursor
+    if (before) {
+      pending.clear()
+      replaceRows(data.logs.map(normalize))
+    } else {
+      for (const row of data.logs) handleIncomingLog(row)
+      flush()
+    }
+    if (viewport.value) viewport.value.scrollTop = 0
+  } catch (err) {
+    if (version === generation) addToast(err.message, { type: 'error' })
+  } finally {
+    if (version === generation) loading.value = false
+  }
+}
+
+function removeUser(name) {
+  for (const [id, log] of pending) if (log.username === name) pending.delete(id)
+  replaceRows(buffer.value.filter(log => log.username !== name))
+}
 
 const logGroupStyles = {
   SUCCESS: 'bg-emerald-600',
@@ -48,9 +130,9 @@ const logGroupStyles = {
 
 // Computed filtered logs for current user
 const filteredLogs = computed(() => {
-  if (!selectedUser.value || !users[selectedUser.value]) return []
+  if (!selectedUser.value || !users.value[selectedUser.value]) return []
   
-  const userLogs = users[selectedUser.value].logs
+  const userLogs = users.value[selectedUser.value].logs
   const tsFilter = filter.value.timestamp ? new Date(filter.value.timestamp) : new Date(0)
 
   return userLogs.filter(log => {
@@ -68,16 +150,38 @@ const usagePercent = computed(() => {
   return Math.max(0, Math.min(100, value))
 })
 
-function getActiveLevels() {
-  if (!selectedUser.value || !users[selectedUser.value]) return []
-  const levels = new Set()
-  filteredLogs.value.forEach(log => levels.add(log.level))
-  return Array.from(levels).sort()
+const collapsed = reactive(new Set())
+const viewport = ref(null)
+const rows = computed(() => {
+  const groups = new Map()
+  for (const log of filteredLogs.value) {
+    if (!groups.has(log.level)) groups.set(log.level, [])
+    groups.get(log.level).push(log)
+  }
+  return [...groups.keys()].sort().flatMap(level => {
+    const entries = groups.get(level)
+    return [{ header: true, level, count: entries.length, id: 'level:' + level },
+      ...(collapsed.has(level) ? [] : entries)]
+  })
+})
+const virtual = useVirtualizer(computed(() => {
+  const list = rows.value
+  return {
+    count: list.length,
+    getScrollElement: () => viewport.value,
+    estimateSize: i => list[i].header ? 54 : 124,
+    getItemKey: i => list[i].id,
+    overscan: 5
+  }
+}))
+const visible = computed(() => virtual.value.getVirtualItems()
+  .map(item => ({ item, log: rows.value[item.index] })).filter(entry => entry.log))
+function measure(el) {
+  if (el) virtual.value.measureElement(el)
 }
-
-function getLogsByLevel(level) {
-  return filteredLogs.value.filter(log => log.level === level)
-}
+watch([selectedUser, filter], () => {
+  if (viewport.value) viewport.value.scrollTop = 0
+}, { deep: true })
 
 function formatTimestamp(date) {
   return date.toLocaleString('en-US', {
@@ -99,41 +203,35 @@ async function joinRoom(roomId = null) {
     if (!confirmed || !data.room.trim()) return
     roomId = data.room.trim()
   }
-  router.push({ query: { room: roomId } })
+  await router.push({ query: { room: roomId } })
   return roomId
 }
 
 async function loadRoom(useCache = true) {
-  if (!useCache && route.query.room) {
-    socket.emit('leave', { room: route.query.room })
-    Object.keys(users).forEach(key => delete users[key])
-    selectedUser.value = null
-    roomInfo.value = null
-  }
-
   let cachedRoom = useCache ? route.query.room || localStorage.getItem('lastRoom') : null
   if (useCache && !cachedRoom && auth.state.user)
     cachedRoom = auth.state.user.username // Auto-join personal room if no room in query or cache
 
   const normalizedRoom = await joinRoom(cachedRoom);
-  if (!normalizedRoom) {
-    roomInfo.value = null
-    roomUsage.value = null
-    return
-  }
-
+  if (!normalizedRoom) return
+  if (activeRoom && activeRoom !== normalizedRoom) socket.emit('leave', { room: activeRoom })
+  resetBuffer()
+  activeRoom = normalizedRoom
+  viewers.value = []
+  roomInfo.value = null
+  roomUsage.value = null
+  const version = generation
   try {
-    roomInfo.value = await apiGet(`/rooms/${encodeURIComponent(normalizedRoom)}`)
-    // Reset users when receiving full history
-    Object.keys(users).forEach(key => delete users[key])
-    socket.emit('join', { room: normalizedRoom })
+    const room = await apiGet(`/rooms/${encodeURIComponent(normalizedRoom)}`)
+    if (version !== generation) return
+    roomInfo.value = room
+    const joined = await socket.timeout(5000).emitWithAck('join', { room: normalizedRoom })
+    if (version !== generation) return
+    if (joined?.status === 'error') throw new Error(joined.message)
     localStorage.setItem('lastRoom', normalizedRoom)
-    socket.emit('get_logs', { room: normalizedRoom }, (response) => {
-      if (response?.status === 'error') {
-        addToast(response.message, { type: 'error', duration: 5000 })
-      }
-    })
+    await page()
   } catch (error) {
+    if (version !== generation) return
     roomInfo.value = null
     roomUsage.value = null
     if (error.message.includes('Room not found')) {
@@ -205,24 +303,10 @@ function selectUser(userName) {
 }
 
 function handleIncomingLog(log) {
-  const username = log.username || log.user || 'unknown';
-  if (!users[username]) {
-    users[username] = {
-      name: username,
-      avatar: log.avatar_url,
-      logs: [],
-      logGroups: new Set()
-    }
-  }
-
-  log.timestamp = new Date(log.timestamp)
-  users[username].logs.unshift(log)        // newest first
-  users[username].logGroups.add(log.level)
-
-  // Auto-select first user
-  if (!selectedUser.value) {
-    selectedUser.value = username
-  }
+  if (history.value || (log.room && log.room !== activeRoom)) return
+  pending.set(log.id, normalize(log))
+  if (pending.size > limit) pending.delete(pending.keys().next().value)
+  flushTimer ??= setTimeout(flush, 50)
 }
 
 async function sendATestLog() {
@@ -239,10 +323,10 @@ async function sendATestLog() {
   if (!confirmed) return;
   const { level, message } = data;
 
-  console.log('Sending test log:', { level, message })
+  const destination = activeRoom
 
   socket.emit('log', {
-    room: route.query.room,
+    room: destination,
     data: {
       user: auth.state.user?.username || 'test_user',
       level, message,
@@ -254,6 +338,8 @@ async function sendATestLog() {
       addToast(response?.message || 'Failed to send test log', { type: 'error', duration: 5000 })
     } else {
       handleIncomingLog({
+        id: response.id,
+        room: destination,
         user: auth.state.user?.username || 'test_user',
         level, message,
         module: 'TestModule',
@@ -266,7 +352,7 @@ async function sendATestLog() {
 
 function clearLogs() {
   const username = auth.state.user?.username
-  if (!selectedUser.value || !users[selectedUser.value] || !users[username]) return
+  if (!selectedUser.value || !users.value[selectedUser.value] || !users.value[username]) return
 
   dialog.confirm(`Are you sure you want to clear all logs for ${username}? This action cannot be undone.`).then(({ confirmed }) => {
     if (!confirmed) return
@@ -274,8 +360,7 @@ function clearLogs() {
       if (response?.status !== 'success') {
         addToast(response?.message || 'Failed to clear logs', { type: 'error', duration: 5000 })
       } else {
-        users[username].logs = []
-        users[username].logGroups.clear()
+        removeUser(username)
         addToast(`Your logs have been cleared successfully`, { type: 'success', duration: 3000 })
       }
     })
@@ -294,21 +379,16 @@ function copyToClipboard(text, event) {
 }
 
 // Socket Setup
-socket.on('connect', () => {
-  loadRoom()
-  onBeforeUnmount(() => {
-    socket.disconnect()
-  });
-})
-
-socket.on('logs', (data) => {
-  // console.log(data);
-  data.logs.forEach(log => handleIncomingLog(log))
+socket.on('connect', () => loadRoom())
+onBeforeUnmount(() => {
+  generation++
+  clearTimeout(flushTimer)
+  socket.disconnect()
 })
 
 socket.on('log', handleIncomingLog)
 socket.on('room:presence', (payload) => {
-  viewers.value = payload?.viewers || []
+  if (payload.room === activeRoom) viewers.value = payload.viewers || []
 })
 
 socket.on('error', (errorText) => {
@@ -324,12 +404,8 @@ socket.on('error', (errorText) => {
 
 socket.on('logs_cleared', (data) => {
   const { room, username } = data
-  if (users[username] && room === route.query.room) {
-    users[username].logs = []
-    users[username].logGroups.clear()
-    if (selectedUser.value === username) {
-      selectedUser.value = null
-    }
+  if (room === activeRoom) {
+    removeUser(username)
     addToast(`Logs for ${username} have been cleared`, { type: 'info', duration: 3000 })
   }
 })
@@ -428,37 +504,29 @@ if (!auth.state.loaded) {
             <input v-model="filter.timestamp" type="datetime-local" class="pl-9 pr-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none" />
             <span class="w-4 h-4 absolute left-3 top-2 text-slate-400">>=</span>
           </div>
+          <button v-if="history" @click="resetBuffer(); page()" :disabled="loading"
+            class="text-indigo-600 font-semibold">Return to live</button>
+          <button v-if="cursor" @click="page(cursor)" :disabled="loading"
+            class="text-indigo-600 font-semibold">Older logs</button>
           <button @click="clearLogs" class="px-4 py-2 bg-red-600 text-white rounded-xl text-sm font-bold hover:bg-red-700 transition-colors">
             Clear Logs
           </button>
         </div>
       </section>
 
-      <!-- Logs Area -->
-      <div class="flex-1 overflow-y-auto px-6 py-1 space-y-8 bg-gray-50 dark:bg-gray-950" v-if="selectedUser && users[selectedUser]">
-        <div v-for="level in getActiveLevels()" :key="level" class="space-y-3">
-          <!-- Level Header -->
-          <details open>
-            <summary
-              class="sticky top-0 z-10 flex items-center justify-between px-5 py-2 rounded-2xl text-white font-medium shadow-sm cursor-pointer"
-              :class="logGroupStyles[level] || logGroupStyles.DEFAULT"
-            >
-              <div class="flex items-center gap-3">
-                <!-- <span class="text-lg">📌</span> -->
-                <span>{{ level }} Logs</span>
-              </div>
-              <span class="text-sm opacity-90">
-                {{ getLogsByLevel(level).length }} entries
-              </span>
-            </summary>
-
-            <!-- Log Cards -->
-            <div class="space-y-3">
-              <div
-                v-for="log in getLogsByLevel(level)"
-                :key="log.timestamp.getTime()"
-                class="bg-white dark:bg-gray-900 rounded-2xl p-5 shadow-sm border border-gray-100 dark:border-gray-700 hover:shadow-md transition-all"
-              >
+      <div v-if="selectedUser && users[selectedUser]" ref="viewport" data-log-viewport
+        class="flex-1 min-h-0 overflow-y-auto px-6 py-1 bg-gray-50 dark:bg-gray-950">
+        <div class="relative" :style="{ height: virtual.getTotalSize() + 'px' }">
+          <div v-for="{ item, log } in visible" :key="item.key" :data-index="item.index"
+            :ref="measure" class="absolute top-0 left-0 w-full pb-3"
+            :style="{ transform: 'translateY(' + item.start + 'px)' }">
+            <button v-if="log.header" :aria-expanded="!collapsed.has(log.level)"
+              @click="collapsed.has(log.level) ? collapsed.delete(log.level) : collapsed.add(log.level)"
+              class="flex w-full justify-between px-5 py-2 rounded-2xl text-white font-medium shadow-sm"
+              :class="logGroupStyles[log.level] || logGroupStyles.DEFAULT">
+              <span>{{ log.level }} Logs</span><span>{{ log.count }} entries</span>
+            </button>
+            <div v-else :data-log-id="log.id" class="break-words bg-white dark:bg-gray-900 rounded-2xl p-5 shadow-sm border border-gray-100 dark:border-gray-700">
                 <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                   <div class="flex-1">
                     <div class="flex items-center gap-3 mb-3">
@@ -473,6 +541,10 @@ if (!auth.state.loaded) {
                     <p class="text-gray-800 dark:text-gray-200 leading-relaxed">
                       {{ log.message }}
                     </p>
+                    <details v-if="log.context && Object.keys(log.context).length" :key="log.id">
+                      <summary class="cursor-pointer text-sm">Context</summary>
+                      <pre class="whitespace-pre-wrap text-xs">{{ JSON.stringify(log.context, null, 2) }}</pre>
+                    </details>
                   </div>
 
                   <button 
@@ -482,9 +554,8 @@ if (!auth.state.loaded) {
                     📋 Copy
                   </button>
                 </div>
-              </div>
             </div>
-          </details>
+          </div>
         </div>
 
         <div v-if="filteredLogs.length === 0" class="text-center py-20 text-gray-500">
